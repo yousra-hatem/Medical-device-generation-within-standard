@@ -1,0 +1,395 @@
+"""
+Anesthesia Machine Helper + Simple Tkinter UI
+
+Features:
+- Input validation for patient & anesthesia parameters
+- Calculation: IBW, tidal volume suggestion, minute ventilation,
+  fresh gas flow (FGF) guideline, rough MAC vaporizer estimate,
+  FiO2 & oxygen checks, and alerts.
+- Simple, easily-modifiable Tkinter UI.
+
+Author: ChatGPT (adapted for lab use)
+Date: 2025-12
+"""
+
+from typing import Dict, List, Optional
+import math
+import tkinter as tk
+from tkinter import ttk, messagebox
+from datetime import datetime
+
+
+# ---------------------------
+# Validation functions
+# ---------------------------
+def validate_patient_info(weight: float, height: float, age: int) -> List[str]:
+    errors: List[str] = []
+    if not isinstance(weight, (int, float)):
+        errors.append("Weight must be numeric.")
+    if not isinstance(height, (int, float)):
+        errors.append("Height must be numeric.")
+    if not isinstance(age, int):
+        errors.append("Age must be integer.")
+    if isinstance(weight, (int, float)) and weight <= 0:
+        errors.append("Weight must be > 0 kg.")
+    if isinstance(height, (int, float)) and height <= 0:
+        errors.append("Height must be > 0 cm.")
+    if isinstance(age, int) and (age <= 0 or age > 120):
+        errors.append("Age must be 1..120 years.")
+    return errors
+
+
+def validate_anesthesia_values(
+    FiO2: float, RR: int, TV: float, FGF: float, vaporizer_mac: float
+) -> List[str]:
+    errors: List[str] = []
+    if not (0.21 <= FiO2 <= 1.0):
+        errors.append("FiO2 must be between 0.21 and 1.0.")
+    if RR <= 0 or RR > 60:
+        errors.append("Respiratory rate must be 1..60 bpm.")
+    if TV <= 0 or TV > 2000:
+        errors.append("Tidal volume must be 1..2000 mL.")
+    if FGF < 0 or FGF > 20:
+        errors.append("Fresh Gas Flow must be 0..20 L/min (typical).")
+    if vaporizer_mac < 0 or vaporizer_mac > 3.0:
+        errors.append("Vaporizer MAC setting should be 0..3.")
+    return errors
+
+
+def validate_inputs(
+    weight, height, age, FiO2, RR, TV, FGF, vaporizer_mac
+) -> Dict[str, object]:
+    errors: List[str] = []
+    errors += validate_patient_info(weight, height, age)
+    errors += validate_anesthesia_values(FiO2, RR, TV, FGF, vaporizer_mac)
+    if errors:
+        return {"status": "ERROR", "messages": errors}
+    return {"status": "VALID"}
+
+
+# ---------------------------
+# Core calculation functions
+# ---------------------------
+def calculate_ibw(height_cm: float, gender: str = "male") -> float:
+    """
+    Simple IBW (Devine-like) formula.
+    height_cm: patient height in cm
+    gender: 'male' or 'female'
+    """
+    if gender.lower().startswith("m"):
+        ibw = 50 + 0.91 * (height_cm - 152.4)
+    else:
+        ibw = 45.5 + 0.91 * (height_cm - 152.4)
+    return round(ibw, 2)
+
+
+def recommend_tidal_volume(ibw_kg: float, strategy: str = "standard") -> Dict[str, float]:
+    """
+    Returns tidal volume in mL and mL/kg.
+    strategy: 'lung_protective' uses 6 mL/kg; 'standard' uses 7-8 mL/kg
+    """
+    if strategy == "lung_protective":
+        tv_ml = ibw_kg * 6
+    elif strategy == "obstructive":
+        tv_ml = ibw_kg * 8
+    else:
+        tv_ml = ibw_kg * 7.5
+    return {"tidal_volume_ml": round(tv_ml, 1), "tidal_volume_ml_kg": round(tv_ml / ibw_kg, 2)}
+
+
+def calculate_minute_ventilation(tv_ml: float, rr: int) -> float:
+    """Calculate minute ventilation (L/min)."""
+    mv = (tv_ml / 1000.0) * rr
+    return round(mv, 2)
+
+
+def recommend_fresh_gas_flow(mv_lpm: float, circuit_type: str = "circle", low_flow_threshold: float = 1.0) -> float:
+    """
+    Suggest FGF in L/min.
+    - For circle systems low-flow anesthesia can be MV * (some fraction).
+    - This is only a guideline, not a clinical prescription.
+    """
+    if circuit_type == "circle":
+        # Typical low-flow FGF 0.5-1 x MV for maintenance; conservative suggestion:
+        suggested = max(0.5, min(2.0, mv_lpm * 0.5))
+    else:
+        # Mapleson or other - higher flows needed
+        suggested = max(2.0, mv_lpm)
+    return round(suggested, 2)
+
+
+def estimate_vaporizer_setting(target_mac: float, age: int) -> float:
+    """
+    Simple heuristic: MAC decreases with age ~6% per decade after 40 (approx).
+    This function returns a relative vaporizer concentration index (not exact %).
+    """
+    if age <= 40:
+        age_factor = 1.0
+    else:
+        decades = (age - 40) / 10.0
+        age_factor = max(0.6, 1.0 - 0.06 * decades)  # clamp to 0.6 minimum
+    # Return "vaporizer index" proportion of MAC (human-readable not machine)
+    return round(target_mac * age_factor, 2)
+
+
+def generate_alerts(results: Dict) -> List[str]:
+    """Create safety alerts based on results dict."""
+    alerts: List[str] = []
+    # Hypoxia alert
+    if results.get("FiO2", 1.0) < 0.3:
+        alerts.append("FiO2 is low (<30%) - ensure adequate oxygenation if needed.")
+    # Low minute ventilation
+    if results.get("minute_ventilation_lpm", 0) < 2.5:
+        alerts.append("Minute ventilation is low (<2.5 L/min) - risk of hypoventilation.")
+    if results.get("minute_ventilation_lpm", 0) > 15:
+        alerts.append("Minute ventilation is high (>15 L/min) - monitor for auto-PEEP or leaks.")
+    # Tidal volume extremes
+    tv_ml = results.get("tidal_volume_ml", 0)
+    tv_mlkg = results.get("tidal_volume_ml_kg", 0)
+    if tv_mlkg > 10:
+        alerts.append("Tidal volume >10 mL/kg - risk of volutrauma.")
+    if tv_ml < 100:
+        alerts.append("Tidal volume very low (<100 mL) - confirm settings for small patients.")
+    # Fresh gas flow extremes
+    fgf = results.get("fresh_gas_flow_lpm", 0)
+    if fgf < 0.2:
+        alerts.append("Fresh gas flow extremely low (<0.2 L/min) - check vaporizer filling & circuit.")
+    if fgf > 10:
+        alerts.append("Fresh gas flow high (>10 L/min) - check for excessive gas use.")
+    return alerts
+
+
+# ---------------------------
+# Main combined calculation
+# ---------------------------
+def anesthesia_calculator(
+    patient_weight: float,
+    patient_height: float,
+    patient_age: int,
+    gender: str,
+    clinical_condition: str,
+    FiO2: float,
+    RR: int,
+    TV_input_ml: Optional[float],
+    circuit_type: str,
+    FGF_input_lpm: Optional[float],
+    target_mac: float
+) -> Dict:
+    """
+    Perform the full anesthesia calculations and return a results dict.
+    TV_input_ml and FGF_input_lpm can be None to use recommended values.
+    """
+    # Validate
+    validation = validate_inputs(patient_weight, patient_height, patient_age, FiO2, RR, TV_input_ml if TV_input_ml else 500, FGF_input_lpm if FGF_input_lpm else 2.0, target_mac)
+    if validation["status"] == "ERROR":
+        return {"status": "ERROR", "messages": validation["messages"], "calculation_timestamp": datetime.now().isoformat()}
+
+    # IBW and tidal volume
+    ibw = calculate_ibw(patient_height, gender)
+    # Choose strategy: lung protective for ARDS
+    strategy = "lung_protective" if clinical_condition.lower() == "ards" else "standard"
+    tv_rec = recommend_tidal_volume(ibw, strategy)
+    tidal_volume_ml = TV_input_ml if (TV_input_ml and TV_input_ml > 0) else tv_rec["tidal_volume_ml"]
+
+    # minute ventilation
+    minute_ventilation = calculate_minute_ventilation(tidal_volume_ml, RR)
+
+    # fresh gas flow recommendation (if user didn't supply)
+    fgf_recommended = recommend_fresh_gas_flow(minute_ventilation, circuit_type)
+    fresh_gas_flow_lpm = FGF_input_lpm if (FGF_input_lpm is not None) else fgf_recommended
+
+    # vaporizer estimate
+    vaporizer_setting_est = estimate_vaporizer_setting(target_mac, patient_age)
+
+    results = {
+        "status": "OK",
+        "patient_parameters": {
+            "weight_kg": patient_weight,
+            "height_cm": patient_height,
+            "age_years": patient_age,
+            "gender": gender,
+            "clinical_condition": clinical_condition
+        },
+        "calculated": {
+            "IBW_kg": ibw,
+            "recommended_tidal_volume_ml": tv_rec["tidal_volume_ml"],
+            "recommended_tidal_volume_ml_kg": tv_rec["tidal_volume_ml_kg"],
+            "tidal_volume_ml": tidal_volume_ml,
+            "respiratory_rate_bpm": RR,
+            "minute_ventilation_lpm": minute_ventilation,
+            "fresh_gas_flow_lpm": fresh_gas_flow_lpm,
+            "recommended_fresh_gas_flow_lpm": fgf_recommended,
+            "estimated_vaporizer_index": vaporizer_setting_est,
+            "FiO2": FiO2,
+            "timestamp": datetime.now().isoformat()
+        }
+    }
+
+    # Add alerts
+    results["alerts"] = generate_alerts({
+        "FiO2": FiO2,
+        "minute_ventilation_lpm": minute_ventilation,
+        "tidal_volume_ml": tidal_volume_ml,
+        "tidal_volume_ml_kg": tidal_volume_ml / ibw if ibw > 0 else 0,
+        "fresh_gas_flow_lpm": fresh_gas_flow_lpm
+    })
+
+    return results
+
+
+# ---------------------------
+# Simple Tkinter UI (editable)
+# ---------------------------
+class AnesthesiaUI(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Anesthesia Machine Helper")
+        self.geometry("820x520")
+        self.resizable(False, False)
+        self.create_widgets()
+
+    def create_widgets(self):
+        # Input frame
+        frm_in = ttk.LabelFrame(self, text="Patient & Anesthesia Inputs", padding=12)
+        frm_in.place(x=10, y=10, width=500, height=320)
+
+        # Patient inputs
+        ttk.Label(frm_in, text="Weight (kg)").grid(row=0, column=0, sticky="w")
+        self.weight_var = tk.DoubleVar(value=70)
+        ttk.Entry(frm_in, textvariable=self.weight_var, width=10).grid(row=0, column=1, sticky="w")
+
+        ttk.Label(frm_in, text="Height (cm)").grid(row=1, column=0, sticky="w")
+        self.height_var = tk.DoubleVar(value=175)
+        ttk.Entry(frm_in, textvariable=self.height_var, width=10).grid(row=1, column=1, sticky="w")
+
+        ttk.Label(frm_in, text="Age (yrs)").grid(row=2, column=0, sticky="w")
+        self.age_var = tk.IntVar(value=35)
+        ttk.Entry(frm_in, textvariable=self.age_var, width=10).grid(row=2, column=1, sticky="w")
+
+        ttk.Label(frm_in, text="Gender").grid(row=3, column=0, sticky="w")
+        self.gender_var = tk.StringVar(value="male")
+        ttk.Combobox(frm_in, textvariable=self.gender_var, values=["male", "female"], width=8, state="readonly").grid(row=3, column=1, sticky="w")
+
+        ttk.Separator(frm_in).grid(row=4, column=0, columnspan=3, pady=6, sticky="ew")
+
+        # Clinical / Ventilator inputs
+        ttk.Label(frm_in, text="Clinical condition").grid(row=5, column=0, sticky="w")
+        self.cond_var = tk.StringVar(value="Normal")
+        ttk.Combobox(frm_in, textvariable=self.cond_var, values=["Normal", "ARDS", "COPD", "Asthma", "Pneumonia"], width=12, state="readonly").grid(row=5, column=1, sticky="w")
+
+        ttk.Label(frm_in, text="FiO2 (0.21-1.0)").grid(row=6, column=0, sticky="w")
+        self.fio2_var = tk.DoubleVar(value=0.5)
+        ttk.Entry(frm_in, textvariable=self.fio2_var, width=8).grid(row=6, column=1, sticky="w")
+
+        ttk.Label(frm_in, text="RR (bpm)").grid(row=7, column=0, sticky="w")
+        self.rr_var = tk.IntVar(value=12)
+        ttk.Entry(frm_in, textvariable=self.rr_var, width=8).grid(row=7, column=1, sticky="w")
+
+        ttk.Label(frm_in, text="Tidal Volume (mL) [optional]").grid(row=8, column=0, sticky="w")
+        self.tv_var = tk.DoubleVar(value=0)  # 0 will mean "use recommended"
+        ttk.Entry(frm_in, textvariable=self.tv_var, width=10).grid(row=8, column=1, sticky="w")
+
+        ttk.Label(frm_in, text="Circuit Type").grid(row=9, column=0, sticky="w")
+        self.circuit_var = tk.StringVar(value="circle")
+        ttk.Combobox(frm_in, textvariable=self.circuit_var, values=["circle", "mapleson", "other"], width=10, state="readonly").grid(row=9, column=1, sticky="w")
+
+        ttk.Label(frm_in, text="Fresh Gas Flow L/min [optional]").grid(row=10, column=0, sticky="w")
+        self.fgf_var = tk.DoubleVar(value=0)  # 0 means auto
+        ttk.Entry(frm_in, textvariable=self.fgf_var, width=10).grid(row=10, column=1, sticky="w")
+
+        ttk.Label(frm_in, text="Target MAC (e.g., 1.0)").grid(row=11, column=0, sticky="w")
+        self.mac_var = tk.DoubleVar(value=1.0)
+        ttk.Entry(frm_in, textvariable=self.mac_var, width=10).grid(row=11, column=1, sticky="w")
+
+        # Buttons
+        ttk.Button(frm_in, text="Calculate", command=self.on_calculate).grid(row=13, column=0, pady=10)
+        ttk.Button(frm_in, text="Clear", command=self.on_clear).grid(row=13, column=1, pady=10)
+
+        # Results frame
+        frm_out = ttk.LabelFrame(self, text="Results", padding=12)
+        frm_out.place(x=520, y=10, width=290, height=500)
+
+        self.out_text = tk.Text(frm_out, wrap="word", width=36, height=28)
+        self.out_text.pack()
+
+    def on_clear(self):
+        self.out_text.delete("1.0", tk.END)
+
+    def on_calculate(self):
+        # Read inputs
+        try:
+            weight = float(self.weight_var.get())
+            height = float(self.height_var.get())
+            age = int(self.age_var.get())
+            gender = str(self.gender_var.get())
+            condition = str(self.cond_var.get())
+            fio2 = float(self.fio2_var.get())
+            rr = int(self.rr_var.get())
+            tv_input = float(self.tv_var.get())
+            tv_input = None if tv_input <= 0 else tv_input
+            circuit = str(self.circuit_var.get())
+            fgf_input = float(self.fgf_var.get())
+            fgf_input = None if fgf_input <= 0 else fgf_input
+            target_mac = float(self.mac_var.get())
+        except Exception as e:
+            messagebox.showerror("Input Error", f"Invalid input: {e}")
+            return
+
+        # Call calculator
+        results = anesthesia_calculator(
+            patient_weight=weight,
+            patient_height=height,
+            patient_age=age,
+            gender=gender,
+            clinical_condition=condition,
+            FiO2=fio2,
+            RR=rr,
+            TV_input_ml=tv_input,
+            circuit_type=circuit,
+            FGF_input_lpm=fgf_input,
+            target_mac=target_mac
+        )
+
+        # Display results
+        self.on_clear()
+        if results.get("status") == "ERROR":
+            self.out_text.insert(tk.END, "ERROR:\n")
+            for msg in results.get("messages", []):
+                self.out_text.insert(tk.END, f" - {msg}\n")
+            return
+
+        calc = results["calculated"]
+        patient = results["patient_parameters"]
+
+        lines = []
+        lines.append(f"Calculation time: {calc['timestamp']}\n")
+        lines.append("Patient:")
+        lines.append(f"  Weight: {patient['weight_kg']} kg")
+        lines.append(f"  Height: {patient['height_cm']} cm")
+        lines.append(f"  Age: {patient['age_years']} yrs")
+        lines.append(f"  Condition: {patient['clinical_condition']}\n")
+
+        lines.append("Ventilation / Anesthesia Recommendations:")
+        lines.append(f"  IBW: {calc['IBW_kg']} kg")
+        lines.append(f"  Recommended TV: {calc['recommended_tidal_volume_ml']} mL ({calc['recommended_tidal_volume_ml_kg']} mL/kg)")
+        lines.append(f"  Using TV: {calc['tidal_volume_ml']} mL")
+        lines.append(f"  RR: {calc['respiratory_rate_bpm']} bpm")
+        lines.append(f"  Minute vent: {calc['minute_ventilation_lpm']} L/min")
+        lines.append(f"  Fresh gas flow: {calc['fresh_gas_flow_lpm']} L/min (recommended {calc['recommended_fresh_gas_flow_lpm']})")
+        lines.append(f"  FiO2: {calc['FiO2']}")
+        lines.append(f"  Vaporizer (index): {calc['estimated_vaporizer_index']}\n")
+
+        if results.get("alerts"):
+            lines.append("Alerts / Warnings:")
+            for a in results["alerts"]:
+                lines.append(f"  - {a}")
+
+        self.out_text.insert(tk.END, "\n".join(lines))
+
+
+# ---------------------------
+# Run UI
+# ---------------------------
+if __name__ == "__main__":
+    app = AnesthesiaUI()
+    app.mainloop()
